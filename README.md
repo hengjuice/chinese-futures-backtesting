@@ -42,49 +42,52 @@ Research toolkit, in the process of becoming a backtester, for **delta-one strat
 
 ```mermaid
 flowchart LR
-    subgraph SRC["🌐 Data sources"]
-        SINA["Sina Finance<br/>(through AKShare)"]
-        FLUXAPI["Onyx Flux API"]
-        BBG["Bloomberg Terminal<br/><i>optional</i>"]
+    subgraph SRC["🌐 Sources"]
+        direction TB
+        SINA["Sina via AKShare"]
+        FLUXAPI["Onyx Flux"]
+        BBG["Bloomberg"]
     end
 
-    subgraph DATA["📦 data/ · provider wrappers"]
-        AKS["data.aks"]
-        FLX["data.flux"]
-        BLP["data.blapi"]
+    subgraph CORE["⚙️ Toolkit"]
+        direction TB
+        DCE["dce_analysis"]
+        PSC["price_series_constructor"]
+        SCR["sina_scraper"]
     end
 
-    subgraph CORE["⚙️ Research toolkit"]
-        DCE["dce_analysis.py<br/>contracts · bars · tenor panels"]
-        PSC["price_series_constructor.py<br/>per-contract charts"]
-        ORTH["orthogonalisation.py<br/>factor neutralising"]
-        SCR["sina_scraper.py<br/>broker positions"]
+    subgraph DATA["📦 data/"]
+        direction TB
+        AKS["aks"]
+        FLX["flux"]
+        BLP["blapi"]
     end
 
     subgraph OUT["📊 Outputs"]
+        direction TB
         PNG["PNG charts"]
-        HTML["Interactive HTML"]
+        HTML["HTML charts"]
         DB[("MongoDB")]
     end
 
-    SINA --> AKS
     SINA --> DCE
     SINA --> SCR
+    SINA --> AKS
     FLUXAPI --> FLX
     BBG -.-> BLP
-
     DCE --> PSC
     DCE --> PNG
     PSC --> HTML
     SCR --> DB
 
-    classDef optional stroke-dasharray: 5 5,opacity:0.7
+    classDef optional stroke-dasharray: 5 5
     class BBG,BLP optional
 ```
 
 **How the layers fit together**
 
 - **`data/`** has one wrapper package per provider. Each follows the same layout: `wrapper.py`, `config.py`, `exceptions.py`, `utils.py`.
+- **The toolkit scripts** call Sina through AKShare directly. The `data/` wrappers are general-purpose clients for notebooks and future code.
 - **`dce_analysis.py`** is the core. It holds the futures universe (the `EXCHANGES` map), fetches bars, and builds tenor panels. Everything downstream works from its long table of bars.
 - **Bloomberg is optional.** The dashed parts need a running Bloomberg Terminal and aren't installed by default.
 
@@ -95,22 +98,30 @@ flowchart LR
 This is what happens when you call `fetch_all_bars()` and then build panels from the result:
 
 ```mermaid
-flowchart TD
-    A["1️⃣ Choose products and a date window<br/>varieties=('I','M'), 2024-01-01 → 2024-12-31"]
-    B["2️⃣ Generate candidate symbols<br/>product × YYMM, padded ±1 year<br/>I2401, I2402, …"]
-    C["3️⃣ Fetch daily bars per contract from Sina<br/>in parallel; contracts that don't exist are skipped"]
-    D["4️⃣ One long table of bars<br/>date · symbol · open · high · low · close · settle · volume · hold"]
+flowchart LR
+    A["1️⃣ Products<br/>+ dates"] --> B["2️⃣ Candidate<br/>symbols"] --> C["3️⃣ Fetch bars<br/>from Sina"] --> D[("4️⃣ Bars<br/>table")]
 
-    A --> B --> C --> D
+    D --> E["🗓️ Contracts by day"]
+    D --> F["🧱 Tenor panel"]
+    D --> G["💧 Liquidity shares"]
+    D --> H["🎨 Contract charts"]
+    F -.-> I["🚧 Backtester"]
 
-    D --> E["🗓️ tradeable_contracts_by_day()<br/>date → contracts listed that day"]
-    D --> F["🧱 build_rolling_tenor_panel()<br/>date × product × M1…M12"]
-    D --> G["💧 liquidity_share_by_tenor()<br/>liquidity_share_by_delivery_month()"]
-    D --> H["🎨 plot_per_contract_panels()"]
-
-    F --> I["🚧 Backtester (next)"]
-    style I stroke-dasharray: 5 5
+    classDef todo stroke-dasharray: 5 5
+    class I todo
 ```
+
+1. **Products and dates.** For example `varieties=("I", "M")` from 2024-01-01 to 2024-12-31.
+2. **Candidate symbols.** Every product × delivery month (YYMM), padded by a year on each side: `I2401`, `I2402`, …
+3. **Fetch bars.** One Sina request per candidate, run in parallel. Contracts that never existed come back empty and are dropped.
+4. **Bars table.** One long table with columns `date · symbol · open · high · low · close · settle · volume · hold`.
+
+| Output | Function | What it gives you |
+|---|---|---|
+| 🗓️ Contracts by day | `tradeable_contracts_by_day()` | date → contracts listed that day |
+| 🧱 Tenor panel | `build_rolling_tenor_panel()` | date × product × M1…M12 → contract symbol |
+| 💧 Liquidity shares | `liquidity_share_by_tenor()`, `liquidity_share_by_delivery_month()` | Where open interest and volume sit on the curve |
+| 🎨 Contract charts | `plot_per_contract_panels()` | Interactive price, OI and volume per contract |
 
 > [!TIP]
 > `hold` is Sina's column name for **open interest**. Ranking tenors by open interest (`rank_by="open_interest"`) usually finds the contract the market actually trades, which in China is often not the front month.
@@ -215,16 +226,21 @@ uv run python price_series_constructor.py   # interactive per-contract panels �
 
 ## 🗺️ Roadmap
 
-The target pipeline. 🟩 exists · 🟨 partly built · dashed = still to build.
+The target pipeline. 🟨 = partly built · dashed = still to build.
 
 ```mermaid
-flowchart LR
-    U["🌏 Universe<br/>products + contract specs"] --> S["💾 Local data store<br/>cached bars"]
-    S --> R["🔁 Continuous series<br/>roll rules + adjustment"]
-    R --> SIG["📐 Signals<br/>carry · momentum · …"]
-    SIG --> P["⚖️ Portfolio<br/>sizing · lots · risk"]
-    P --> X["🧾 Execution sim<br/>fees · slippage · limit moves"]
-    X --> REP["📊 Reports<br/>PnL · Sharpe · drawdown"]
+flowchart TB
+    subgraph DATA["Data"]
+        direction LR
+        U["🌏 Universe<br/>products + specs"] --> S["💾 Data store<br/>cached bars"] --> R["🔁 Continuous series<br/>roll + adjust"]
+    end
+
+    subgraph STRAT["Strategy"]
+        direction LR
+        SIG["📐 Signals<br/>carry · momentum"] --> P["⚖️ Portfolio<br/>sizing · lots"] --> X["🧾 Execution sim<br/>fees · slippage"] --> REP["📊 Reports<br/>PnL · drawdown"]
+    end
+
+    DATA --> STRAT
 
     classDef partial fill:#fff3cd,stroke:#d39e00,color:#664d03
     classDef todo stroke-dasharray: 5 5
