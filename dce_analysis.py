@@ -1,136 +1,56 @@
-"""Build a {date: [tradeable DCE contracts]} mapping from Sina daily bars.
+"""Contract discovery, rolling-tenor panels and liquidity diagnostics from Sina daily bars.
 
-Why this exists instead of `ak.get_futures_daily(market="DCE")`:
+Why Sina instead of `ak.get_futures_daily(market="DCE")`:
 DCE's public JSON endpoint now sits behind a JS-cookie WAF (HTTP 412),
 so akshare's DCE backend is broken. Sina's per-contract daily endpoint
 still works for both live and expired contracts, so we enumerate
-candidate (variety, YYMM) symbols and invert their date columns.
+candidate (variety, YYMM) symbols and keep the ones that exist.
+
+Downloading and caching live in `data.futures`; this module builds on top.
 """
 
 from __future__ import annotations
 
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date
 from typing import Literal
 
-import akshare as ak
 import matplotlib
 import pandas as pd
 
-matplotlib.use("Agg")  # non-GUI backend; needed because ThreadPoolExecutor + TkAgg deadlocks
+from data.futures import EXCHANGES, MONTH_CODES, BarStore, parse_symbol
 
-# Standard futures month codes (CME convention, used widely in commodity desks)
-MONTH_CODES: dict[str, int] = {
-    "F": 1, "G": 2, "H": 3, "J": 4, "K": 5, "M": 6,
-    "N": 7, "Q": 8, "U": 9, "V": 10, "X": 11, "Z": 12,
-}
+matplotlib.use("Agg")  # non-GUI backend, so plotting works in scripts and threads
 
 RankBy = Literal["expiry", "open_interest", "volume"]
 
-# Variety code -> English product name, grouped by exchange.
-# Includes some delisted products so historical bars don't silently drop.
-EXCHANGES: dict[str, dict[str, str]] = {
-    "DCE": {
-        "A": "Soybean No.1", "B": "Soybean No.2", "M": "Soybean Meal",
-        "Y": "Soybean Oil", "P": "Palm Oil", "C": "Corn", "CS": "Corn Starch",
-        "JD": "Egg", "L": "LLDPE", "V": "PVC", "PP": "Polypropylene",
-        "J": "Coke", "JM": "Coking Coal", "I": "Iron Ore",
-        "EG": "Ethylene Glycol", "EB": "Styrene", "PG": "LPG",
-        "LH": "Live Hog", "RR": "Japonica Rice", "FB": "Fiberboard",
-        "BB": "Plywood",
-    },
-    "ZCE": {
-        "CF": "Cotton", "SR": "Sugar", "TA": "PTA", "OI": "Rapeseed Oil",
-        "MA": "Methanol", "FG": "Glass", "RM": "Rapeseed Meal",
-        "SF": "Ferrosilicon", "SM": "Manganese Silicon", "CY": "Cotton Yarn",
-        "ZC": "Thermal Coal", "AP": "Apple", "CJ": "Red Date",
-        "UR": "Urea", "SA": "Soda Ash", "PF": "PTA Short Fiber",
-        "PK": "Peanut", "RS": "Rapeseed", "WH": "Strong Wheat",
-        "JR": "Japonica Rice", "LR": "Late Indica Rice", "PM": "Common Wheat",
-        "RI": "Early Indica Rice", "SH": "Caustic Soda",
-    },
-    "SHFE": {
-        "CU": "Copper", "AL": "Aluminum", "ZN": "Zinc", "PB": "Lead",
-        "NI": "Nickel", "SN": "Tin", "AU": "Gold", "AG": "Silver",
-        "RB": "Steel Rebar", "HC": "Hot-rolled Coil", "WR": "Wire Rod",
-        "SS": "Stainless Steel", "FU": "Fuel Oil", "BU": "Bitumen",
-        "RU": "Natural Rubber", "SP": "Paper Pulp", "AO": "Alumina",
-        "BR": "Butadiene Rubber",
-    },
-    "INE": {
-        "SC": "Crude Oil", "LU": "Low-Sulfur Fuel Oil", "NR": "TSR20 Rubber",
-        "BC": "Intl Copper", "EC": "Container Shipping Index",
-    },
-    "GFEX": {
-        "SI": "Industrial Silicon", "LC": "Lithium Carbonate",
-        "PS": "Polysilicon",
-    },
-}
-
 # Back-compat: existing functions reference DCE_VARIETIES as their default.
 DCE_VARIETIES: tuple[str, ...] = tuple(EXCHANGES["DCE"].keys())
-
-
-def _candidate_yymm(start: date, end: date) -> list[str]:
-    """Delivery months that could plausibly be tradeable somewhere in [start, end].
-
-    Contracts list ~12 months ahead, so we widen the window by a year on each side.
-    """
-    months: list[str] = []
-    y0, y1 = start.year - 1, end.year + 1
-    for y in range(y0, y1 + 1):
-        for m in range(1, 13):
-            months.append(f"{y % 100:02d}{m:02d}")
-    return months
-
-
-def _fetch_one(symbol: str) -> pd.DataFrame | None:
-    """Fetch Sina daily bars for `symbol`, or None if the contract doesn't exist."""
-    try:
-        df = ak.futures_zh_daily_sina(symbol=symbol)
-    except Exception:
-        return None
-    if df is None or df.empty:
-        return None
-    df = df.copy()
-    df["symbol"] = symbol
-    return df
+_parse_symbol = parse_symbol  # old private name, still imported elsewhere
 
 
 def fetch_all_bars(
     start_date: str,
     end_date: str,
     varieties: tuple[str, ...] = DCE_VARIETIES,
-    max_workers: int = 12,
+    max_workers: int = 4,
+    refresh: bool = False,
+    strict: bool = True,
 ) -> pd.DataFrame:
-    """Fetch daily bars for every plausible DCE contract in the window.
+    """Daily bars for every contract of `varieties` that traded in the window.
 
-    Returns a long DataFrame with columns [date, symbol, open, high, low, close,
-    volume, hold, settle], already filtered to [start_date, end_date].
+    Bars come from the local cache (`data.futures.BarStore`); only new or
+    still-live contracts are downloaded. Returns a long DataFrame with columns
+    [date, symbol, open, high, low, close, volume, hold, settle], filtered to
+    [start_date, end_date]. `hold` is open interest.
+
+    Raises `data.futures.IncompleteDataError` if any contract fails to download,
+    unless `strict=False`. The download report is in `bars.attrs["fetch_report"]`.
     """
-    start = pd.to_datetime(start_date).date()
-    end = pd.to_datetime(end_date).date()
-    symbols = [f"{v}{yymm}" for v in varieties for yymm in _candidate_yymm(start, end)]
-
-    frames: list[pd.DataFrame] = []
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_fetch_one, s): s for s in symbols}
-        for fut in as_completed(futures):
-            df = fut.result()
-            if df is not None:
-                frames.append(df)
-
-    if not frames:
-        return pd.DataFrame(
-            columns=["date", "symbol", "open", "high", "low", "close",
-                     "volume", "hold", "settle"]
-        )
-
-    out = pd.concat(frames, ignore_index=True)
-    out["date"] = pd.to_datetime(out["date"]).dt.date
-    out = out[(out["date"] >= start) & (out["date"] <= end)]
-    return out.reset_index(drop=True)
+    store = BarStore(max_workers=max_workers)
+    bars, report = store.load_products(varieties, start_date, end_date,
+                                       refresh=refresh, strict=strict)
+    bars.attrs["fetch_report"] = report
+    return bars
 
 
 def tradeable_contracts_by_day(
@@ -145,14 +65,6 @@ def tradeable_contracts_by_day(
             .apply(lambda s: sorted(s.unique().tolist()))
             .to_dict()
     )
-
-
-def _parse_symbol(s: str) -> tuple[str, int]:
-    """'M2405' -> ('M', 2405). Splits leading alpha prefix from YYMM digits."""
-    i = 0
-    while i < len(s) and s[i].isalpha():
-        i += 1
-    return s[:i], int(s[i:])
 
 
 def _order_one_day(
