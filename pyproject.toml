@@ -1,0 +1,37 @@
+[project]
+name = "chinese"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = [
+    "akshare>=1.18.60",
+    "apscheduler>=3.10,<4", # sina_scraper uses the 3.x BlockingScheduler API
+    "dotenv>=0.9.9",
+    "ipykernel>=7.2.0",
+    "jupyter>=1.1.1",
+    "loguru>=0.7.3",
+    "matplotlib>=3.10.9",
+    "numpy>=2.4.4",
+    "openpyxl>=3.1.5",
+    "pandas>=3.0.2",
+    "plotly>=6.0",
+    "polars>=1.40.1",
+    "pymongo>=4.0",
+    "requests>=2.33.1",
+    "scikit-learn>=1.8.0",
+    "scipy>=1.17.1",
+    "statsmodels>=0.14.6",
+    "tqdm>=4.67.3",
+    "tushare>=1.4.29",
+]
+
+[dependency-groups]
+# Bloomberg SDK: needs a Terminal / bbcomm at runtime. Install with `uv sync --group bloomberg`.
+bloomberg = ["blpapi"]
+
+[tool.uv.sources]
+blpapi = { index = "bloomberg" }
+
+[[tool.uv.index]]
+name = "bloomberg"
+url = "https://blpapi.bloomberg.com/repository/releases/python/simple/"
+explicit = true

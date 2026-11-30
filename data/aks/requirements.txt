@@ -1,0 +1,17 @@
+# Core dependencies
+akshare>=1.0.0
+pandas>=1.0.0
+loguru>=0.6.0
+
+# Optional: Testing
+pytest>=6.0.0
+pytest-cov>=2.10.0
+
+# Optional: Performance optimization
+numpy>=1.19.0
+
+# Optional: Caching
+cachetools>=4.0.0
+
+# Optional: Configuration validation
+attr>=19.0.0
