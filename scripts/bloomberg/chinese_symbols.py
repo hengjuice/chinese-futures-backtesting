@@ -164,8 +164,11 @@ CFFEX = {
 
 # ---------------------------------------------------------------------------
 # GFEX — Guangzhou Futures Exchange (广州期货交易所)
+# Bloomberg prefixes not confirmed yet ("SI"/"LC"/"PS" are Sina's codes, not
+# Bloomberg's). Empty prefixes are skipped and listed as "not configured".
 # ---------------------------------------------------------------------------
-# GFEX = {
-#     "Industrial Silicon":  "SI",   # 工业硅
-#     "Lithium Carbonate":   "LC",   # 碳酸锂
-# }
+GFEX = {
+    "Industrial Silicon":  "",   # 工业硅
+    "Lithium Carbonate":   "",   # 碳酸锂
+    "Polysilicon":         "",   # 多晶硅
+}

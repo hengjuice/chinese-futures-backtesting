@@ -84,7 +84,6 @@ def element_to_python(elem: Any) -> Any:
     if elem.isNull():
         return None
 
-    dtype = elem.datatype()
     # Sequence (struct-like): map of named sub-elements
     if elem.isComplexType() and not elem.isArray():
         return {

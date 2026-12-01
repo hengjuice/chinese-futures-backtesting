@@ -71,6 +71,16 @@ def build_futures_workbook(output_file: Path = OUTPUT_FILE) -> Path:
 	failed_rows: List[Dict[str, object]] = []
 
 	for exchange, product_name, prefix in _iter_products():
+		if not prefix:
+			failed_rows.append(
+				{
+					"exchange": exchange,
+					"product_name": product_name,
+					"prefix": prefix,
+					"error": "no Bloomberg prefix configured in chinese_symbols.py",
+				}
+			)
+			continue
 		try:
 			result = checker.check_prefix(prefix)
 		except Exception as exc:
