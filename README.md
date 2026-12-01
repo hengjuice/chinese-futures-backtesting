@@ -28,8 +28,9 @@ Research toolkit, in the process of becoming a backtester, for **delta-one strat
 
 | | Capability | Where |
 |---|---|---|
-| 🔎 | **Contract discovery**: find every contract that actually traded in a date window, on DCE, SHFE, ZCE, INE and GFEX | [`dce_analysis.py`](dce_analysis.py) |
-| 📈 | **Daily bars per contract**: open, high, low, close, settle, volume and open interest | [`dce_analysis.py`](dce_analysis.py) |
+| 🔎 | **Contract discovery**: find every contract that actually traded in a date window, on DCE, SHFE, ZCE, INE and GFEX | [`data/futures/`](data/futures/) |
+| 📈 | **Daily bars per contract**: open, high, low, close, settle, volume and open interest | [`data/futures/`](data/futures/) |
+| 💾 | **Local cache with reliable downloads**: retries, a report of anything that failed, and only new data downloaded on later runs | [`data/futures/store.py`](data/futures/store.py) |
 | 🧱 | **Rolling-tenor panels**: map each date to M1, M2, … M12, ranked by expiry, open interest or volume | `build_rolling_tenor_panel()` |
 | 💧 | **Liquidity diagnostics**: which tenors and delivery months hold the open interest and volume | `plot_liquidity_diagnostics()` |
 | 🎨 | **Interactive per-contract charts** in Plotly | [`price_series_constructor.py`](price_series_constructor.py) |
@@ -49,18 +50,19 @@ flowchart LR
         BBG["Bloomberg"]
     end
 
+    subgraph DATA["📦 data/"]
+        direction TB
+        FUT["futures · cache"]
+        AKS["aks"]
+        FLX["flux"]
+        BLP["blapi"]
+    end
+
     subgraph CORE["⚙️ Toolkit"]
         direction TB
         DCE["dce_analysis"]
         PSC["price_series_constructor"]
         SCR["sina_scraper"]
-    end
-
-    subgraph DATA["📦 data/"]
-        direction TB
-        AKS["aks"]
-        FLX["flux"]
-        BLP["blapi"]
     end
 
     subgraph OUT["📊 Outputs"]
@@ -70,11 +72,12 @@ flowchart LR
         DB[("MongoDB")]
     end
 
-    SINA --> DCE
-    SINA --> SCR
+    SINA --> FUT
     SINA --> AKS
+    SINA --> SCR
     FLUXAPI --> FLX
     BBG -.-> BLP
+    FUT --> DCE
     DCE --> PSC
     DCE --> PNG
     PSC --> HTML
@@ -86,9 +89,9 @@ flowchart LR
 
 **How the layers fit together**
 
-- **`data/`** has one wrapper package per provider. Each follows the same layout: `wrapper.py`, `config.py`, `exceptions.py`, `utils.py`.
-- **The toolkit scripts** call Sina through AKShare directly. The `data/` wrappers are general-purpose clients for notebooks and future code.
-- **`dce_analysis.py`** is the core. It holds the futures universe (the `EXCHANGES` map), fetches bars, and builds tenor panels. Everything downstream works from its long table of bars.
+- **`data/futures/`** is where bars come from. It holds the universe (the `EXCHANGES` map), the trading calendar, the Sina client and the local cache.
+- **`dce_analysis.py`** builds on it: tenor panels and liquidity diagnostics. Everything downstream works from one long table of bars.
+- **`data/aks`, `data/flux`, `data/blapi`** are general-purpose provider clients for notebooks and future code.
 - **Bloomberg is optional.** The dashed parts need a running Bloomberg Terminal and aren't installed by default.
 
 ---
@@ -99,7 +102,7 @@ This is what happens when you call `fetch_all_bars()` and then build panels from
 
 ```mermaid
 flowchart LR
-    A["1️⃣ Products<br/>+ dates"] --> B["2️⃣ Candidate<br/>symbols"] --> C["3️⃣ Fetch bars<br/>from Sina"] --> D[("4️⃣ Bars<br/>table")]
+    A["1️⃣ Products<br/>+ dates"] --> B["2️⃣ Candidate<br/>symbols"] --> C["3️⃣ Cache, or<br/>Sina if stale"] --> D[("4️⃣ Bars<br/>table")]
 
     D --> E["🗓️ Contracts by day"]
     D --> F["🧱 Tenor panel"]
@@ -113,7 +116,11 @@ flowchart LR
 
 1. **Products and dates.** For example `varieties=("I", "M")` from 2024-01-01 to 2024-12-31.
 2. **Candidate symbols.** Every product × delivery month (YYMM), padded by a year on each side: `I2401`, `I2402`, …
-3. **Fetch bars.** One Sina request per candidate, run in parallel. Contracts that never existed come back empty and are dropped.
+3. **Cache, or Sina if stale.** Each contract is read from the local cache in `.cache/futures/` when possible, and downloaded otherwise (four at a time, with retries):
+   - **Expired contracts** are downloaded once, then never again.
+   - **Live contracts** are downloaded again once a newer trading day has settled (after 17:00 Beijing time).
+   - **Symbols that were never listed** are remembered, so they aren't requested every time.
+   - **Failed downloads** are never hidden. `fetch_all_bars` raises `IncompleteDataError` naming them; run again to retry, or pass `strict=False` to continue without them.
 4. **Bars table.** One long table with columns `date · symbol · open · high · low · close · settle · volume · hold`.
 
 | Output | Function | What it gives you |
@@ -160,6 +167,15 @@ date
 2025-01-27  M2505  M2509  M2507
 ```
 
+To see what was downloaded, cached or missing, check `bars.attrs["fetch_report"].summary()`. You can also use the data layer directly:
+
+```python
+from data.futures import BarStore
+
+bars, report = BarStore().load_products(["I", "M"], "2025-01-01", "2025-01-31")
+print(report.summary())  # 60 downloaded, 0 from cache, 12 not listed, 0 failed
+```
+
 **3. Make the charts:**
 
 ```powershell
@@ -168,7 +184,13 @@ uv run python price_series_constructor.py   # interactive per-contract panels �
 ```
 
 > [!WARNING]
-> Both scripts download several years of data, one contract at a time. Expect them to take a while.
+> The first run of each script downloads several years of contracts and takes a while. Later runs read from the cache and only fetch what's new.
+
+**4. Run the tests** (offline, no network needed):
+
+```powershell
+uv run pytest
+```
 
 <details>
 <summary><b>Optional extras</b></summary>
@@ -187,7 +209,8 @@ uv run python price_series_constructor.py   # interactive per-contract panels �
 
 | Source | Used by | What you get | Status |
 |---|---|---|---|
-| **Sina via AKShare** (`futures_zh_daily_sina`) | `dce_analysis.py` | Daily bars for each live or expired contract | ✅ Main source |
+| **Sina daily bars** (the endpoint behind AKShare's `futures_zh_daily_sina`) | `data.futures` | Daily bars for each live or expired contract | ✅ Main source |
+| **Sina trading calendar via AKShare** (`calendar_trade_date_hist_sina`) | `data.futures` | Exchange trading days | ✅ Cached weekly |
 | **Exchange APIs via AKShare** (`get_futures_daily`) | — | Daily bars for a whole exchange | ⚠️ DCE blocks it (HTTP 412) |
 | **Sina position rankings** | `sina_scraper.py` | Top-broker long and short positions | ✅ Needs MongoDB |
 | **Onyx Flux** | `data.flux` | Products, pricing, tickers, calendars | 🔑 Needs an API key |
@@ -201,12 +224,13 @@ uv run python price_series_constructor.py   # interactive per-contract panels �
 
 ```text
 .
-├── data/                        # 📦 Provider wrappers
-│   ├── aks/                     #    AKShare
+├── data/                        # 📦 Data layer
+│   ├── futures/                 # ⭐ Universe, trading calendar, Sina client, Parquet cache
+│   ├── aks/                     #    AKShare wrapper
 │   ├── flux/                    #    Onyx Flux API
 │   └── blapi/                   #    Bloomberg (optional)
 │
-├── dce_analysis.py              # ⭐ Futures universe, bar fetching, tenor panels, liquidity
+├── dce_analysis.py              # ⭐ Tenor panels and liquidity diagnostics
 ├── price_series_constructor.py  #    Interactive per-contract Plotly charts
 ├── orthogonalisation.py         #    Factor-neutralisation examples
 ├── sina_scraper.py              #    Daily broker-position scraper → MongoDB
@@ -217,8 +241,10 @@ uv run python price_series_constructor.py   # interactive per-contract panels �
 ├── fair_value_downloader.py     #    Bloomberg fair-value snapshots per contract
 ├── query.py                     #    Small Bloomberg query helpers
 │
+├── tests/                       # 🧪 Offline tests (uv run pytest)
 ├── liquidity_charts/            # 📊 Generated charts
 ├── *.ipynb                      # 📓 Exploration notebooks
+├── .cache/futures/              # 💾 Downloaded bars (not in git)
 └── pyproject.toml / uv.lock     # 📌 Dependencies
 ```
 
@@ -226,7 +252,7 @@ uv run python price_series_constructor.py   # interactive per-contract panels �
 
 ## 🗺️ Roadmap
 
-The target pipeline. 🟨 = partly built · dashed = still to build.
+The target pipeline. 🟩 = built · 🟨 = partly built · dashed = still to build.
 
 ```mermaid
 flowchart TB
@@ -242,17 +268,19 @@ flowchart TB
 
     DATA --> STRAT
 
+    classDef done fill:#d4edda,stroke:#28a745,color:#155724
     classDef partial fill:#fff3cd,stroke:#d39e00,color:#664d03
     classDef todo stroke-dasharray: 5 5
+    class S done
     class U,R partial
-    class S,SIG,P,X,REP todo
+    class SIG,P,X,REP todo
 ```
 
 - [x] Contract discovery and daily bars for 5 exchanges
 - [x] Rolling-tenor panels (by expiry, open interest or volume)
 - [x] Liquidity diagnostics
-- [ ] Reliable downloads: retries, and report failures instead of skipping them
-- [ ] Local Parquet cache with incremental updates
+- [x] Reliable downloads: retries, and report failures instead of skipping them
+- [x] Local Parquet cache with incremental updates
 - [ ] Contract specs: multiplier, tick size, fees, margin, price limits
 - [ ] Continuous price series with roll rules and price adjustment
 - [ ] Strategy interface and vectorised backtest engine
@@ -264,7 +292,7 @@ flowchart TB
 
 ## ⚠️ Known limitations
 
-- **The parallel download can silently drop contracts.** `fetch_all_bars` treats any request error as "this contract doesn't exist," so data Sina refuses under load goes missing without a warning. This has to be fixed before running real backtests.
-- **AKShare scrapes public websites.** Its endpoints can change or break without notice. DCE's own endpoint already has.
+- **Bars come from one unofficial Sina endpoint.** It can change or break without notice, as DCE's own endpoint already has. If its format changes, downloads fail loudly rather than returning bad data.
+- **The cache trusts expired contracts.** If Sina ever corrects old history, the cache won't notice. Pass `refresh=True` to download everything again.
 - **Daily data only** for full history. Sina's intraday bars only go back a short time.
 - **Sessions:** a daily bar includes the previous evening's night session, which matters for strategies that trade at the open.
