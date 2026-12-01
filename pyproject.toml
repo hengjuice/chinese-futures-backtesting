@@ -1,10 +1,12 @@
 [project]
-name = "chinese"
+name = "tradelab"
 version = "0.1.0"
+description = "Research, backtesting and paper trading for Chinese futures"
+readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "akshare>=1.18.60",
-    "apscheduler>=3.10,<4", # sina_scraper uses the 3.x BlockingScheduler API
+    "apscheduler>=3.10,<4", # scripts/sina_positions_scraper.py uses the 3.x BlockingScheduler API
     "dotenv>=0.9.9",
     "ipykernel>=7.2.0",
     "jupyter>=1.1.1",
@@ -42,4 +44,7 @@ explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+
+[build-system]
+requires = ["uv_build>=0.11.6,<0.12"]
+build-backend = "uv_build"

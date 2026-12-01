@@ -1,0 +1,303 @@
+"""Liquidity diagnostics: where open interest and volume sit on the curve.
+
+All functions take the long bar table from `tradelab.data.load_bars`.
+"""
+
+from __future__ import annotations
+
+import matplotlib
+import pandas as pd
+
+from tradelab.venues.china import parse_symbol
+
+from .term_structure import top_n_oi_by_product
+
+matplotlib.use("Agg")  # non-GUI backend, so plotting works in scripts and threads
+
+
+def plot_oi_seasonality(
+    bars: pd.DataFrame,
+    top_n: int = 3,
+    products: list[str] | None = None,
+    ncols: int = 4,
+    figsize: tuple[float, float] | None = None,
+    savepath: str | None = None,
+):
+    """One subplot per product: x=day-of-year, y=normalized total OI, one line per year.
+
+    Normalization: each year's series is rebased so its first observation = 1.0.
+    """
+    import matplotlib.pyplot as plt
+
+    daily = top_n_oi_by_product(bars, top_n=top_n)
+    if products is not None:
+        daily = daily.loc[:, [p for p in products if p in daily.columns]]
+    daily = daily.dropna(axis=1, how="all")
+
+    products_list = list(daily.columns)
+    nrows = -(-len(products_list) // ncols)
+    fig, axes = plt.subplots(
+        nrows, ncols,
+        figsize=figsize or (4 * ncols, 2.6 * nrows),
+        sharex=True,
+        squeeze=False,
+    )
+
+    years = sorted(daily.index.year.unique())
+    cmap = plt.get_cmap("viridis")
+    year_colors = {y: cmap(i / max(len(years) - 1, 1)) for i, y in enumerate(years)}
+    latest_year = years[-1]
+
+    month_starts = [pd.Timestamp(2001, m, 1).dayofyear for m in range(1, 13)]
+    month_labels = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    for ax, product in zip(axes.flat, products_list):
+        series = daily[product].dropna()
+        for year in years:
+            year_data = series[series.index.year == year]
+            if year_data.empty:
+                continue
+            normed = year_data / year_data.iloc[0]
+            doy = year_data.index.dayofyear
+            is_latest = year == latest_year
+            ax.plot(
+                doy, normed,
+                color="crimson" if is_latest else year_colors[year],
+                lw=1.6 if is_latest else 0.9,
+                alpha=1.0 if is_latest else 0.55,
+                zorder=3 if is_latest else 2,
+            )
+        ax.axhline(1.0, color="grey", lw=0.6, ls="--", alpha=0.6)
+        ax.set_title(product, fontsize=10)
+        ax.set_xticks(month_starts)
+        ax.set_xticklabels(month_labels, fontsize=7)
+        ax.tick_params(axis="y", labelsize=7)
+        ax.grid(True, alpha=0.25)
+
+    for ax in axes.flat[len(products_list):]:
+        ax.set_visible(False)
+
+    handles = [
+        plt.Line2D([0], [0], color=year_colors[y], lw=1.2, label=str(y))
+        for y in years if y != latest_year
+    ]
+    handles.append(plt.Line2D([0], [0], color="crimson", lw=2, label=f"{latest_year} (current)"))
+    fig.legend(handles=handles, loc="lower center", ncol=len(years),
+               fontsize=8, frameon=False)
+
+    fig.suptitle(
+        f"DCE open-interest seasonality — top-{top_n} contracts/product, "
+        f"rebased to year-start = 1.0",
+        fontsize=12,
+    )
+    fig.tight_layout(rect=[0, 0.04, 1, 0.97])
+
+    if savepath:
+        fig.savefig(savepath, dpi=130, bbox_inches="tight")
+        print(f"saved to {savepath}")
+    return fig
+
+
+def liquidity_share_by_tenor(
+    bars: pd.DataFrame, top_n: int = 6, value: str = "hold"
+) -> pd.DataFrame:
+    """For each (product, tenor rank), share of that product's total OI / volume.
+
+    Tenor rank is assigned per (date, product) by sorting `value` descending.
+    Rows sum to 1.0 (within `top_n` tenors).
+    """
+    df = bars.copy()
+    df["variety"] = df["symbol"].map(lambda s: parse_symbol(s)[0])
+    df[value] = pd.to_numeric(df[value], errors="coerce").fillna(0)
+
+    ranked = df.sort_values(["date", "variety", value], ascending=[True, True, False])
+    ranked["tenor"] = ranked.groupby(["date", "variety"]).cumcount() + 1
+    ranked = ranked[ranked["tenor"] <= top_n]
+
+    summed = (
+        ranked.groupby(["variety", "tenor"])[value]
+        .sum()
+        .unstack("tenor")
+        .reindex(columns=range(1, top_n + 1))
+        .fillna(0)
+    )
+    totals = summed.sum(axis=1)
+    return summed.div(totals.where(totals > 0), axis=0).fillna(0)
+
+
+def liquidity_share_by_delivery_month(
+    bars: pd.DataFrame, value: str = "hold"
+) -> pd.DataFrame:
+    """For each (product, delivery-month-of-year), share of that product's total OI / volume.
+
+    Rows sum to 1.0 across the 12 months.
+    """
+    df = bars.copy()
+    parsed = df["symbol"].map(parse_symbol)
+    df["variety"] = parsed.map(lambda p: p[0])
+    df["delivery_month"] = parsed.map(lambda p: p[1] % 100)
+    df[value] = pd.to_numeric(df[value], errors="coerce").fillna(0)
+
+    summed = (
+        df.groupby(["variety", "delivery_month"])[value]
+        .sum()
+        .unstack("delivery_month")
+        .reindex(columns=range(1, 13))
+        .fillna(0)
+    )
+    totals = summed.sum(axis=1)
+    return summed.div(totals.where(totals > 0), axis=0).fillna(0)
+
+
+def plot_liquidity_diagnostics(
+    bars: pd.DataFrame,
+    top_n: int = 6,
+    min_total_oi: float = 1e5,
+    savepath: str | None = None,
+):
+    """4-panel diagnostic: (tenor-slot, delivery-month) × (OI, volume).
+
+    Each row = one product, each cell = share of that product's total OI/volume.
+    Products with negligible total OI in the window are dropped.
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import PercentFormatter
+
+    df = bars.copy()
+    df["variety"] = df["symbol"].map(lambda s: parse_symbol(s)[0])
+    df["hold"] = pd.to_numeric(df["hold"], errors="coerce").fillna(0)
+    keep = df.groupby("variety")["hold"].sum()
+    active = sorted(keep[keep > min_total_oi].index)
+
+    tenor_oi = liquidity_share_by_tenor(bars, top_n, "hold").loc[active]
+    tenor_vol = liquidity_share_by_tenor(bars, top_n, "volume").loc[active]
+    month_oi = liquidity_share_by_delivery_month(bars, "hold").loc[active]
+    month_vol = liquidity_share_by_delivery_month(bars, "volume").loc[active]
+
+    fig, axes = plt.subplots(
+        2, 2,
+        figsize=(14, max(4, 0.45 * len(active) * 2 + 2)),
+        gridspec_kw={"width_ratios": [top_n, 12]},
+    )
+
+    month_labels = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    def _draw(ax, data, col_labels, title):
+        arr = data.values
+        im = ax.imshow(arr, cmap="YlOrRd", vmin=0, vmax=arr.max(), aspect="auto")
+        ax.set_xticks(range(len(col_labels)))
+        ax.set_xticklabels(col_labels, fontsize=8)
+        ax.set_yticks(range(len(data.index)))
+        ax.set_yticklabels(data.index, fontsize=8)
+        for i in range(arr.shape[0]):
+            for j in range(arr.shape[1]):
+                v = arr[i, j]
+                if v < 0.005:
+                    continue
+                txt_color = "white" if v > arr.max() * 0.55 else "black"
+                ax.text(j, i, f"{v * 100:.0f}", ha="center", va="center",
+                        fontsize=7, color=txt_color)
+        ax.set_title(title, fontsize=10)
+        cbar = fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02)
+        cbar.formatter = PercentFormatter(1.0, decimals=0)
+        cbar.update_ticks()
+
+    tenor_labels = [f"M{i + 1}" for i in range(top_n)]
+    _draw(axes[0, 0], tenor_oi, tenor_labels, "OI share by tenor rank (M1 = highest-OI)")
+    _draw(axes[0, 1], month_oi, month_labels, "OI share by delivery month")
+    _draw(axes[1, 0], tenor_vol, tenor_labels, "Volume share by tenor rank")
+    _draw(axes[1, 1], month_vol, month_labels, "Volume share by delivery month")
+
+    fig.suptitle(
+        "DCE liquidity diagnostics — where does the OI / volume sit?\n"
+        "(values are % of product total; rows sum to ~100%)",
+        fontsize=12,
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.96])
+
+    if savepath:
+        fig.savefig(savepath, dpi=130, bbox_inches="tight")
+        print(f"saved to {savepath}")
+    return fig
+
+
+def plot_delivery_month_shares(
+    bars: pd.DataFrame,
+    name_map: dict[str, str],
+    exchange_label: str,
+    savepath: str | None = None,
+    min_total_oi: float = 1e4,
+):
+    """Two-panel figure for one exchange: OI share and Volume share by delivery month.
+
+    Rows are products (English names), columns are Jan-Dec, values are % of that
+    product's total OI / volume that sat in contracts of that delivery month
+    over the full bar history. Products are sorted by total OI descending so
+    the most-traded ones appear at the top.
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import PercentFormatter
+
+    df = bars.copy()
+    df["variety"] = df["symbol"].map(lambda s: parse_symbol(s)[0])
+    df["hold"] = pd.to_numeric(df["hold"], errors="coerce").fillna(0)
+    totals = df.groupby("variety")["hold"].sum()
+    active = totals[totals > min_total_oi].sort_values(ascending=False).index.tolist()
+    if not active:
+        print(f"  [{exchange_label}] no active products with OI > {min_total_oi:.0f}")
+        return None
+
+    oi_share = liquidity_share_by_delivery_month(bars, "hold").loc[active]
+    vol_share = liquidity_share_by_delivery_month(bars, "volume").loc[active]
+
+    english = [name_map.get(v, v) for v in active]
+    oi_share.index = english
+    vol_share.index = english
+
+    month_labels = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    fig, axes = plt.subplots(
+        1, 2,
+        figsize=(16, max(3, 0.45 * len(active) + 1.5)),
+        sharey=True,
+    )
+
+    def _draw(ax, data, title):
+        arr = data.values
+        vmax = max(arr.max(), 1e-6)
+        im = ax.imshow(arr, cmap="YlOrRd", vmin=0, vmax=vmax, aspect="auto")
+        ax.set_xticks(range(12))
+        ax.set_xticklabels(month_labels, fontsize=8)
+        ax.set_yticks(range(len(data.index)))
+        ax.set_yticklabels(data.index, fontsize=8)
+        for i in range(arr.shape[0]):
+            for j in range(arr.shape[1]):
+                v = arr[i, j]
+                if v < 0.005:
+                    continue
+                txt_color = "white" if v > vmax * 0.55 else "black"
+                ax.text(j, i, f"{v * 100:.0f}", ha="center", va="center",
+                        fontsize=7, color=txt_color)
+        ax.set_title(title, fontsize=11)
+        cbar = fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02)
+        cbar.formatter = PercentFormatter(1.0, decimals=0)
+        cbar.update_ticks()
+
+    _draw(axes[0], oi_share, "Open-Interest share")
+    _draw(axes[1], vol_share, "Volume share")
+
+    fig.suptitle(
+        f"{exchange_label} — liquidity by delivery month "
+        f"(% of each product's total over {bars['date'].min()} to {bars['date'].max()})",
+        fontsize=12,
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.95])
+
+    if savepath:
+        fig.savefig(savepath, dpi=130, bbox_inches="tight")
+        print(f"  saved {savepath}")
+    plt.close(fig)
+    return fig
